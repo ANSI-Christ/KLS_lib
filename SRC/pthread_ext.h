@@ -394,7 +394,8 @@ typedef struct __pthread_pool_task_t{
 }_pthread_pool_task_t;
 
 typedef struct{
-    _pthread_pool_task_t *first, *last;
+    _pthread_pool_task_t *first;
+    union{_pthread_pool_task_t *t; void *q;} last;
 }_pthread_pool_queue_t;
 
 struct _pthread_pool_t{
@@ -419,16 +420,18 @@ typedef struct{char _; pthread_t t;}_pthread_pool_align_t;
 #define _pthread_pool_pad(_N_) ((_PTHREAD_OFFSETOF(_pthread_pool_align_t,t) - ((_PTHREAD_OFFSETOF(struct _pthread_pool_t,queue)+sizeof(_pthread_pool_queue_t)*(_N_)) % _PTHREAD_OFFSETOF(_pthread_pool_align_t,t))) % _PTHREAD_OFFSETOF(_pthread_pool_align_t,t) )
 #define _pthread_pool_tids(_p_) ((pthread_t*)(((char*)(_p_->queue+1+(unsigned int)_p_->max))+_pthread_pool_pad(1+(unsigned int)_p_->max)))
 
+static void _pthread_pool_initq(_pthread_pool_queue_t *q, const _pthread_pool_queue_t * const e){
+    do{q->first=NULL; q->last.q=q;}while(q++!=e);
+}
+
 static void _pthread_pool_append(pthread_pool_t * const p,_pthread_pool_task_t * const t,const unsigned char prio){
     _pthread_pool_queue_t * const q=p->queue+prio;
-    if(q->last) q->last->next=t;
-    else q->first=t;
-    q->last=t;
+    q->last.t=q->last.t->next=t;
 }
 
 static void _pthread_pool_prepend(pthread_pool_t * const p,_pthread_pool_task_t * const t,const unsigned char prio){
     _pthread_pool_queue_t * const q=p->queue+prio;
-    if( !(t->next=q->first) ) q->last=t;
+    if( !(t->next=q->first) ) q->last.t=t;
     q->first=t;
 }
 
@@ -436,7 +439,7 @@ static _pthread_pool_task_t *_pthread_pool_pop(pthread_pool_t * const p){
     _pthread_pool_queue_t * const q=p->queue+p->peak;
     _pthread_pool_task_t * const t=q->first;
     if(t && !(q->first=t->next)){
-        q->last=NULL;
+        q->last.q=q;
         while(p->peak && !p->queue[--p->peak].first);
     } return t;
 }
@@ -448,15 +451,16 @@ static void _pthread_pool_reject(pthread_pool_t * const p){
         while(c){
             _pthread_pool_queue_t * const i=p->queue+(--c);
             if(i->first){
-                q->last->next=i->first;
+                q->last.t->next=i->first;
                 q->last=i->last;
-                i->first=i->last=NULL;
+                i->first=NULL;
+                i->last.q=i;
             }
         }
-        p->reject=q->last;
+        p->reject=q->last.t;
         if(p->peak!=p->max){
             p->queue[(p->peak=p->max)]=*q;
-            q->first=NULL; q->last=NULL;
+            q->first=NULL; q->last.q=q;
         }
     }
 }
@@ -575,7 +579,8 @@ int pthread_pool_create(pthread_pool_t ** const pool,const pthread_poolattr_t * 
             p->max=prio;
             if(detached==PTHREAD_CREATE_DETACHED) p->ctrl|=4;
             if((void*)p!=_p){p->ctrl|=16; ((void**)p)[-1]=_p;}
-            memset(p->queue,0,qsize);
+
+            _pthread_pool_initq(p->queue,p->queue+prio);
 
             {_pthread_pool_initializer_t cfg[1]={{p,pattr,_pthread_pool_tids(p),pattrs>1,count,0}};
             if( !(err=pthread_create(cfg->tid,cfg->attr,(void*(*)(void*))_pthread_pool_worker,cfg)) ){
@@ -602,13 +607,15 @@ int pthread_pool_detach(pthread_pool_t * const p){
 
 void pthread_pool_destroy(pthread_pool_t * const p,const unsigned char now){
     if(p){
-        unsigned int i=1|32|((now!=0)<<1);
-        pthread_mutex_lock(p->mtx);
-        i=(p->ctrl|=i);
-        pthread_cond_signal(p->cond);
-        pthread_mutex_unlock(p->mtx);
-        if(i & 12) return;
-        if(p->count) pthread_join(_pthread_pool_tids(p)[0],NULL);
+        if(p->count){
+            unsigned int i=1|32|((now!=0)<<1);
+            pthread_mutex_lock(p->mtx);
+            i=(p->ctrl|=i);
+            pthread_cond_signal(p->cond);
+            pthread_mutex_unlock(p->mtx);
+            if(i & 12) return;
+            pthread_join(_pthread_pool_tids(p)[0],NULL);
+        }
         _pthread_pool_release(p);
     }
 }
